@@ -8,6 +8,10 @@ on:
         required: false
         default: 'false'
 
+permissions:
+  contents: read
+  actions: write   # 用于删除旧 Artifact
+
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
   REPO_BRANCH: master
@@ -15,11 +19,7 @@ env:
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
   TZ: Asia/Shanghai
-
-  # 上传控制
   UPLOAD_FIRMWARE: true
-
-  # 强制 Node 24（避免未来问题）
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
@@ -27,32 +27,28 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    # ✅ 拉代码
+    # 拉代码
     - name: Checkout
       uses: actions/checkout@v4
 
-    # ✅ Node 24（新版）
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '24'
-
-    # ✅ 初始化环境（瘦身 + 清空间）
+    # 清理磁盘空间 + 安装编译依赖
     - name: Initialization environment
       run: |
-        sudo rm -rf /etc/apt/sources.list.d/*
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker image prune --all --force || true
         sudo apt-get -qq update
         sudo apt-get -qq install $(curl -fsSL https://is.gd/openwrt_depends)
         sudo apt-get -qq autoremove --purge
         sudo apt-get clean
         sudo timedatectl set-timezone "$TZ"
+        df -h
 
-    # ✅ 克隆源码
+    # 克隆源码
     - name: Clone source code
       run: |
         git clone $REPO_URL -b $REPO_BRANCH openwrt
 
-    # ✅ 缓存 dl（排除 go-mod-cache，避免缓存被损坏的 Go 模块）
+    # 缓存 dl（排除 go-mod-cache，避免缓存被损坏的 Go 模块）
     - name: Cache dl
       uses: actions/cache@v4
       with:
@@ -63,10 +59,10 @@ jobs:
         restore-keys: |
           dl-v3-
 
-    # ✅ 自定义 feeds
+    # 自定义 feeds
     - name: Load custom feeds
       run: |
-        [ -e feeds.conf.default ] && mv feeds.conf.default openwrt/
+        [ -e feeds.conf.default ] && mv feeds.conf.default openwrt/ || true
         chmod +x $DIY_P1_SH
         cd openwrt
         ../$DIY_P1_SH
@@ -75,37 +71,35 @@ jobs:
       run: |
         cd openwrt
         ./scripts/feeds update -a
+        # 若 small8 中存在重复的 geoview，优先使用 feeds/packages 官方版本
+        rm -rf feeds/small8/geoview
         ./scripts/feeds install -a
 
-    # ✅ 加载配置
+    # 加载配置
     - name: Load configuration
       run: |
-        [ -e files ] && mv files openwrt/files
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
+        [ -e files ] && mv files openwrt/files || true
+        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config || true
         chmod +x $DIY_P2_SH
         cd openwrt
         ../$DIY_P2_SH
 
-    # ✅ SSH 调试（保留）
+    # SSH 调试
     - name: SSH connection
       uses: P3TERX/ssh2actions@v1.0.0
       if: github.event.inputs.ssh == 'true'
 
-    # ✅ 下载依赖
+    # 下载依赖
     - name: Download packages
       run: |
         cd openwrt
-        # 清理可能残留的损坏 Go 模块缓存
-        rm -rf dl/go-mod-cache
-        # 若 small8 源中存在重复的 geoview，优先保留 feeds/packages 官方版本
-        rm -rf feeds/small8/geoview package/feeds/small8/geoview
-        ./scripts/feeds install -a
         make defconfig
         make download -j8
+        # 只清理下载失败的残缺源码包，绝不能碰 go-mod-cache
+        # （Go 模块里有大量 <1KB 的正常 .go 文件，删掉会导致 geoview 编译失败）
         find dl -type f -size -1024c -not -path 'dl/go-mod-cache/*' -print -delete
 
-
-    # ✅ 编译（自动 fallback）
+    # 编译（自动 fallback）
     - name: Compile
       id: compile
       run: |
@@ -118,7 +112,7 @@ jobs:
         echo "DEVICE_NAME=_${DEVICE}" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
-    # ✅ 整理固件
+    # 整理固件
     - name: Organize firmware
       if: steps.compile.outputs.status == 'success'
       run: |
@@ -126,20 +120,21 @@ jobs:
         rm -rf packages
         echo "FIRMWARE=$PWD" >> $GITHUB_ENV
 
-    # ✅ 上传固件
+    # 上传固件
     - name: Upload firmware
       uses: actions/upload-artifact@v4
-      if: steps.compile.outputs.status == 'success'
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
       with:
         name: OpenWrt${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
 
-    # ✅ 自动清理旧 Artifact（替代 GitRML）
+    # 自动清理旧 Artifact（保留最新 9 个）
     - name: Delete old artifacts
-      run: |
-        gh api repos/${{ github.repository }}/actions/artifacts \
-        --jq '.artifacts[] | select(.expired==false) | .id' \
-        | tail -n +10 \
-        | xargs -r -n1 -I {} gh api -X DELETE repos/${{ github.repository }}/actions/artifacts/{}
+      if: steps.compile.outputs.status == 'success'
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+          --jq '.artifacts[] | select(.expired==false) | .id' \
+          | tail -n +10 \
+          | xargs -r -n1 -I {} gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/{}"
